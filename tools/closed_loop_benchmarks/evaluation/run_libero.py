@@ -1,7 +1,6 @@
 """LIBERO closed-loop evaluation via the separately running Kairos HTTP service."""
 import argparse
 import json
-import math
 import os
 from pathlib import Path
 import time
@@ -19,7 +18,7 @@ def validate_service_contract(health):
 
 
 def execute_chunk(env, predictions, anchor, observation, step_limit,
-                  frames=None, wrist_frames=None, live_hook=None, viewer=None):
+                  frames=None, wrist_frames=None, live_hook=None):
     """Hold the target anchor fixed and decode against each new observation."""
     predictions = np.asarray(predictions)
     if predictions.ndim != 2 or predictions.shape[1] != 256 or not len(predictions):
@@ -28,7 +27,6 @@ def execute_chunk(env, predictions, anchor, observation, step_limit,
         raise ValueError('Execution limit must fit the predicted action chunk')
     success, done, used = False, False, 0
     for prediction in predictions[:step_limit]:
-        step_start = time.monotonic() if viewer is not None else None
         current = state_from_observation(observation)
         command = decode_action(prediction, anchor, current)
         observation, _, done, _ = env.step(command.tolist())
@@ -39,14 +37,6 @@ def execute_chunk(env, predictions, anchor, observation, step_limit,
             wrist_frames.append(np.ascontiguousarray(observation['robot0_eye_in_hand_image'][::-1,::-1]))
         if live_hook is not None:
             live_hook(observation)
-        if viewer is not None:
-            # Canonical launch_passive usage: sync from the loop that steps physics,
-            # and throttle execution to wall-clock ~20Hz for human viewing.
-            if viewer.is_running():
-                viewer.sync()
-            delay = 0.05 - (time.monotonic() - step_start)
-            if delay > 0:
-                time.sleep(delay)
         success = bool(env.check_success())
         if success or done:
             break
@@ -98,10 +88,6 @@ def main():
     p.add_argument('--denoising-steps', type=int, choices=[5], default=5)
     p.add_argument('--seed', type=int, default=0)
     p.add_argument('--url', default='http://127.0.0.1:8008')
-    p.add_argument('--native-view', action='store_true',
-                   help='Demo/debug only: open a real-time MuJoCo viewer window '
-                        '(requires a display); simulation runs at wall-clock ~20Hz and '
-                        'the window stays open after the run until closed')
     p.add_argument('--record-video', action='store_true',
                    help='Write an annotated [agentview|wrist] mp4 next to the output, '
                         'from the native 256x256 observations (requires opencv-python)')
@@ -119,14 +105,6 @@ def main():
             import cv2  # noqa: F401
         except ImportError as exc:
             raise SystemExit('opencv-python is required for --record-video and --live') from exc
-    if args.native_view:
-        # pyGLFW's wheel bundles both Wayland and X11 variants of libglfw and
-        # auto-loads the Wayland-only build on Wayland sessions, whose window
-        # handling is fragile (mouse events crash the window). Select the X11
-        # build explicitly before glfw is first imported, and detach the session
-        # so GLFW picks X11/XWayland.
-        os.environ['PYGLFW_LIBRARY_VARIANT'] = 'x11'
-        os.environ.pop('WAYLAND_DISPLAY', None)
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
     if output.exists():
@@ -152,38 +130,7 @@ def main():
     health = client.health()
     validate_service_contract(health)
     env = OffScreenRenderEnv(bddl_file_name=str(Path(get_libero_path('bddl_files'))/task.problem_folder/task.bddl_file),
-                             camera_heights=256, camera_widths=256,
-                             # Only with the --native-view demo flag: robosuite's default
-                             # hard_reset=True rebuilds the whole MjSim on every reset,
-                             # which would leave the viewer attached to dead objects
-                             # (frozen picture). In-place reset keeps the same objects
-                             # alive for the viewer. Evaluation runs without the flag
-                             # keep the stock hard_reset=True.
-                             hard_reset=not args.native_view)
-    native_viewer = None
-    if args.native_view:
-        import mujoco
-        import mujoco.viewer
-        # robosuite wraps the official bindings; the viewer needs the raw objects.
-        native_viewer = mujoco.viewer.launch_passive(env.sim.model._model, env.sim.data._data)
-        # Seed a free camera from the policy's agentview viewpoint. A FIXED camera
-        # ignores all mouse interaction; a seeded FREE one starts at the same
-        # vantage but supports drag/zoom like any native viewer.
-        model = env.sim.model._model
-        cam_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, 'agentview')
-        if cam_id >= 0:
-            try:
-                cam = native_viewer.cam
-            except AttributeError:
-                cam = native_viewer._cam
-            pos = model.cam_pos0[cam_id]
-            view = -model.cam_mat0[cam_id].reshape(3, 3)[:, 2]
-            dist = 0.9
-            cam.type = mujoco.mjtCamera.mjCAMERA_FREE
-            cam.lookat[:] = pos + view * dist
-            cam.distance = dist
-            cam.elevation = math.degrees(math.asin(max(-1.0, min(1.0, float(view[2])))))
-            cam.azimuth = math.degrees(math.atan2(float(view[0]), -float(view[1])))
+                             camera_heights=256, camera_widths=256)
     record = args.record_video or args.live
     def gripper_openness(o):
         return float(np.clip(np.abs(np.asarray(o['robot0_gripper_qpos'])).mean() / 0.04, 0, 1))
@@ -196,10 +143,6 @@ def main():
                 validate_controller(env.robots[0].controller)
                 for _ in range(10):
                     obs, _, _, _ = env.step([0,0,0,0,0,0,-1])
-                    if native_viewer is not None and native_viewer.is_running():
-                        native_viewer.sync()
-                if native_viewer is not None and native_viewer.is_running():
-                    native_viewer.sync()
                 started = time.monotonic()
                 steps, calls, success = 0, 0, False
                 frames = [np.ascontiguousarray(obs['agentview_image'][::-1,::-1])] if record else None
@@ -235,8 +178,7 @@ def main():
                     calls += 1
                     obs, used, success, done = execute_chunk(env, uas, anchor, obs,
                         min(args.execute_steps, args.max_steps - steps),
-                        frames=frames, wrist_frames=wrist_frames, live_hook=live_hook,
-                        viewer=native_viewer)
+                        frames=frames, wrist_frames=wrist_frames, live_hook=live_hook)
                     if args.live:
                         write_video(Path(args.live_dir)/'preview.mp4', frames, wrist_frames,
                                     task.name, grippers, call_ids, success)
@@ -262,16 +204,6 @@ def main():
                 log.write(json.dumps(result)+'\n'); log.flush()
                 print(json.dumps(result), flush=True)
     finally:
-        if native_viewer is not None:
-            if native_viewer.is_running():
-                print('[viewer] run finished; window stays open until you close it', flush=True)
-                try:
-                    while native_viewer.is_running():
-                        native_viewer.sync()
-                        time.sleep(1 / 30)
-                except Exception:
-                    pass  # sim torn down during shutdown
-            native_viewer.close()
         env.close()
 
 
