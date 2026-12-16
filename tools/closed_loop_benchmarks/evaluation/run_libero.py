@@ -53,12 +53,6 @@ def execute_chunk(env, predictions, anchor, observation, step_limit,
     return observation, used, success, bool(done)
 
 
-def policy_view(image):
-    """Downsample one rendered view to the 256x256 policy input size."""
-    import cv2
-    return cv2.resize(np.ascontiguousarray(image[::-1,::-1]), (256, 256), interpolation=cv2.INTER_AREA)
-
-
 def compose_frame(agentview, wrist, task_name, step, call, gripper, success):
     """[agentview | wrist] side-by-side at native render resolution, with status annotations."""
     import cv2
@@ -104,17 +98,13 @@ def main():
     p.add_argument('--denoising-steps', type=int, choices=[5], default=5)
     p.add_argument('--seed', type=int, default=0)
     p.add_argument('--url', default='http://127.0.0.1:8008')
-    p.add_argument('--render-size', type=int, default=256,
-                   help='Simulator camera resolution; the policy input is always '
-                        'downsampled to 256x256. Larger values give sharper recordings '
-                        'and viewer frames at extra render cost (e.g. 512).')
     p.add_argument('--native-view', action='store_true',
-                   help='Open a real-time MuJoCo viewer window (requires a display); '
-                        'simulation runs at wall-clock ~20Hz and the window stays open '
-                        'after the run until closed')
+                   help='Demo/debug only: open a real-time MuJoCo viewer window '
+                        '(requires a display); simulation runs at wall-clock ~20Hz and '
+                        'the window stays open after the run until closed')
     p.add_argument('--record-video', action='store_true',
-                   help='Write an annotated [agentview|wrist] mp4 next to the output '
-                        '(requires opencv-python)')
+                   help='Write an annotated [agentview|wrist] mp4 next to the output, '
+                        'from the native 256x256 observations (requires opencv-python)')
     p.add_argument('--live', action='store_true',
                    help='Write a live preview (latest.jpg refreshed every step, '
                         'preview.mp4 refreshed after each policy chunk) while running '
@@ -124,11 +114,11 @@ def main():
     args = p.parse_args()
     if not 1 <= args.execute_steps <= args.horizon or min(args.episodes, args.max_steps) < 1 or args.episode_offset < 0:
         p.error('Invalid action chunk or episode count')
-    if args.render_size != 256 or args.record_video or args.live:
+    if args.record_video or args.live:
         try:
             import cv2  # noqa: F401
         except ImportError as exc:
-            raise SystemExit('opencv-python is required for --render-size != 256, --record-video and --live') from exc
+            raise SystemExit('opencv-python is required for --record-video and --live') from exc
     if args.native_view:
         # pyGLFW's wheel bundles both Wayland and X11 variants of libglfw and
         # auto-loads the Wayland-only build on Wayland sessions, whose window
@@ -162,11 +152,13 @@ def main():
     health = client.health()
     validate_service_contract(health)
     env = OffScreenRenderEnv(bddl_file_name=str(Path(get_libero_path('bddl_files'))/task.problem_folder/task.bddl_file),
-                             camera_heights=args.render_size, camera_widths=args.render_size,
-                             # robosuite's default hard_reset=True rebuilds the whole MjSim on
-                             # every reset, which would leave a native viewer attached to dead
-                             # objects (frozen picture). In-place reset keeps the same objects
-                             # alive for the viewer.
+                             camera_heights=256, camera_widths=256,
+                             # Only with the --native-view demo flag: robosuite's default
+                             # hard_reset=True rebuilds the whole MjSim on every reset,
+                             # which would leave the viewer attached to dead objects
+                             # (frozen picture). In-place reset keeps the same objects
+                             # alive for the viewer. Evaluation runs without the flag
+                             # keep the stock hard_reset=True.
                              hard_reset=not args.native_view)
     native_viewer = None
     if args.native_view:
@@ -234,9 +226,8 @@ def main():
                     anchor = state_from_observation(obs)
                     # Match the published LIBERO image convention and native
                     # training canvas: main camera, then wrist camera horizontally.
-                    image = np.concatenate(
-                        [np.ascontiguousarray(obs[key][::-1,::-1]) if args.render_size == 256 else policy_view(obs[key])
-                         for key in ['agentview_image','robot0_eye_in_hand_image']], axis=1)
+                    image = np.concatenate([np.ascontiguousarray(obs[key][::-1,::-1])
+                                            for key in ['agentview_image','robot0_eye_in_hand_image']], axis=1)
                     uas, metadata = client.predict(args.benchmark, encode_state(anchor), image,
                         task.language,
                         horizon=args.horizon, seed=args.seed + episode * 100000 + calls,
